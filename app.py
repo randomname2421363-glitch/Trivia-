@@ -1,198 +1,184 @@
+# -*- coding: utf-8 -*-
 import streamlit as st
 import requests
 import random
 import time
-import threading  # להוספת טיימר אמיתי יותר
+import threading
+from streamlit_server_state import server_state, server_state_lock, server_state_synchronizer
 
-# ------------------ הגדרות גלובליות ------------------
-st.set_page_config(page_title="טריוויה עם חברים", layout="wide", initial_sidebar_state="expanded")
+# הגדרות
+st.set_page_config(page_title="טריוויה עם חברים - חדרים", layout="wide")
 
-# רשימת נושאים מורחבת (כמו בקוד המקורי)
 CATEGORIES = {
     9: "ידע כללי",
-    10: "בידור: ספרים",
-    11: "בידור: סרטים",
-    12: "בידור: מוזיקה",
-    13: "בידור: מחזות זמר ותיאטרון",
-    14: "בידור: טלוויזיה",
-    15: "בידור: משחקי וידאו",
-    16: "בידור: משחקי לוח",
-    17: "מדע וטבע",
-    18: "מדע: מחשבים",
-    19: "מדע: מתמטיקה",
-    20: "מיתולוגיה",
-    21: "ספורט",
-    22: "גיאוגרפיה",
-    23: "היסטוריה",
-    24: "פוליטיקה",
-    25: "אמנות",
-    26: "סלבריטאים",
-    27: "בעלי חיים",
-    28: "רכבים",
-    29: "בידור: קומיקס",
-    30: "גאדג'טים",
-    31: "בידור: אנימה ומנגה יפנית",
-    32: "בידור: קריקטורות ואנימציה"
+    10: "ספרים", 11: "סרטים", 12: "מוזיקה", 15: "משחקי וידאו",
+    17: "מדע וטבע", 23: "היסטוריה", 22: "גיאוגרפיה", 21: "ספורט",
+    # אפשר להוסיף עוד
 }
 
-# ------------------ Session State (שמירת מצב המשחק) ------------------
-if "game_started" not in st.session_state:
-    st.session_state.game_started = False
-    st.session_state.players = {}  # {player_name: score}
-    st.session_state.current_question = None
-    st.session_state.answers = {}  # {player_name: (answer, timestamp)}
-    st.session_state.timer_end = None
-    st.session_state.question_count = 0
-    st.session_state.total_questions = 10
-    st.session_state.time_per_question = 20
-    st.session_state.max_players = 8
-    st.session_state.category_id = 9
-    st.session_state.host_name = None
-    st.session_state.game_over = False
-    st.session_state.answer_submitted = {}  # {player_name: bool}
+def get_room_state(room_code):
+    key = f"trivia_room_{room_code}"
+    if key not in server_state:
+        with server_state_lock[key]:
+            if key not in server_state:  # double-checked locking
+                server_state[key] = {
+                    "players": {},                  # {name: score}
+                    "current_question": None,
+                    "answers": {},                  # {name: (answer, timestamp)}
+                    "timer_end": None,
+                    "question_count": 0,
+                    "game_started": False,
+                    "game_over": False,
+                    "host": None,
+                    "category_id": 9,
+                    "total_questions": 10,
+                    "time_per_question": 20,
+                    "max_players": 8,
+                }
+    return server_state[key]
 
-# ------------------ פונקציות עזר ------------------
-def fetch_question(category_id):
-    """מביא שאלה חדשה מה-API"""
-    url = f"https://opentdb.com/api.php?amount=1&category={category_id}&type=multiple"
-    resp = requests.get(url).json()
-    if resp["response_code"] == 0:
-        q = resp["results"][0]
-        answers = [q["correct_answer"]] + q["incorrect_answers"]
-        random.shuffle(answers)
-        return {
-            "question": q["question"],
-            "correct": q["correct_answer"],
-            "options": answers
-        }
-    return None
+# ------------------ ממשק ------------------
+st.title("🎉 טריוויה עם חברים - גרסת חדרים 🎉")
 
-def calculate_scores():
-    """מחשב ניקוד לפי סדר תשובות נכונות"""
-    correct_answers = sorted(
-        [(name, data[1]) for name, data in st.session_state.answers.items() if data[0] == st.session_state.current_question["correct"]],
-        key=lambda x: x[1]  # מיון לפי זמן
-    )
-    points = [1000, 950, 900, 850, 800, 750, 700, 650]  # עד 8 שחקנים
-    for idx, (name, _) in enumerate(correct_answers):
-        if idx < len(points):
-            st.session_state.players[name] += points[idx]
-        else:
-            st.session_state.players[name] += 500  # בונוס מינימלי
+room_code = st.text_input("הכנס קוד חדר (או המצא חדש)", value="חדר123", max_chars=20).strip()
 
-def start_timer():
-    """טיימר רקע - מחכה זמן ומעדכן"""
-    time.sleep(st.session_state.time_per_question)
-    if not st.session_state.game_over:
-        process_question_end()
+if not room_code:
+    st.warning("חייב להכניס קוד חדר!")
+    st.stop()
 
-def process_question_end():
-    """טיפול בסיום שאלה: חישוב ניקוד, מעבר לשאלה הבאה"""
-    calculate_scores()
-    st.session_state.question_count += 1
-    st.session_state.answers = {}
-    st.session_state.answer_submitted = {}
-    if st.session_state.question_count >= st.session_state.total_questions:
-        st.session_state.game_over = True
-    else:
-        st.session_state.current_question = fetch_question(st.session_state.category_id)
-        st.session_state.timer_end = time.time() + st.session_state.time_per_question
-        threading.Thread(target=start_timer).start()  # הפעלת טיימר חדש
-    st.rerun()
+room = get_room_state(room_code)
 
-# ------------------ סיידבר להגדרות ------------------
-with st.sidebar:
-    st.title("הגדרות")
-    if not st.session_state.game_started:
-        selected_cat = st.selectbox("בחר נושא", list(CATEGORIES.values()))
-        st.session_state.category_id = [k for k, v in CATEGORIES.items() if v == selected_cat][0]
-
-        st.session_state.total_questions = st.slider("כמות שאלות", 3, 50, 10)
-        st.session_state.time_per_question = st.slider("זמן לשאלה (שניות)", 10, 120, 20)
-        st.session_state.max_players = st.number_input("מקסימום שחקנים", 2, 12, 8)
-
-# ------------------ ממשק ראשי ------------------
-st.title("🎉 טריוויה עם חברים 🎉")
-
-player_name = st.text_input("הכנס את שמך כדי להצטרף/לשחק", key="player_name_input")
+player_name = st.text_input("שם השחקן שלך", key=f"player_{room_code}").strip()
 
 if player_name:
-    if player_name not in st.session_state.players:
-        if len(st.session_state.players) < st.session_state.max_players:
-            st.session_state.players[player_name] = 0
-            if not st.session_state.host_name:
-                st.session_state.host_name = player_name  # הראשון הוא המארח
-            st.success(f"ברוך הבא, {player_name}!")
+    if player_name not in room["players"]:
+        if len(room["players"]) >= room["max_players"]:
+            st.error("החדר מלא!")
         else:
-            st.error("המשחק מלא! מקסימום שחקנים הגיע.")
+            with server_state_lock[f"trivia_room_{room_code}"]:
+                room["players"][player_name] = 0
+                if not room["host"]:
+                    room["host"] = player_name
+            st.success(f"הצטרפת כ-{player_name}!")
+            server_state_synchronizer.request_rerun()   # מעדכן את כולם
     else:
-        st.info(f"אתה כבר בפנים, {player_name}!")
+        st.info(f"כבר מחובר כ-{player_name}")
 
-# תצוגת שחקנים וניקוד
-st.subheader("שחקנים במשחק")
-player_list = list(st.session_state.players.items())
-if player_list:
-    for name, score in sorted(player_list, key=lambda x: x[1], reverse=True):
-        st.write(f"{name}: {score} נקודות")
-else:
-    st.write("אין שחקנים עדיין...")
+# תצוגת שחקנים
+st.subheader("שחקנים בחדר")
+with st.container(border=True):
+    for name, score in sorted(room["players"].items(), key=lambda x: x[1], reverse=True):
+        emoji = "👑 " if name == room["host"] else ""
+        st.write(f"{emoji}{name}: {score} נקודות")
 
-if not st.session_state.game_started:
-    st.subheader("מחכה להתחלה...")
-    if player_name == st.session_state.host_name:
-        if st.button("התחל משחק!", type="primary"):
-            if len(st.session_state.players) >= 2:
-                st.session_state.game_started = True
-                st.session_state.current_question = fetch_question(st.session_state.category_id)
-                st.session_state.timer_end = time.time() + st.session_state.time_per_question
-                threading.Thread(target=start_timer).start()
-                st.rerun()
+# הגדרות (רק למארח)
+if player_name == room["host"] and not room["game_started"]:
+    st.subheader("הגדרות (מארח בלבד)")
+    cat_name = st.selectbox("נושא", list(CATEGORIES.values()), key="cat_select")
+    room["category_id"] = [k for k,v in CATEGORIES.items() if v == cat_name][0]
+    
+    room["total_questions"] = st.slider("כמות שאלות", 3, 30, room["total_questions"])
+    room["time_per_question"] = st.slider("זמן לשאלה (שניות)", 10, 60, room["time_per_question"])
+    room["max_players"] = st.number_input("מקס שחקנים", 2, 12, room["max_players"])
+
+    if st.button("התחל משחק!", type="primary"):
+        with server_state_lock[f"trivia_room_{room_code}"]:
+            room["game_started"] = True
+            room["current_question"] = fetch_question(room["category_id"])
+            room["timer_end"] = time.time() + room["time_per_question"]
+            room["question_count"] = 0
+            room["answers"] = {}
+            room["game_over"] = False
+        threading.Thread(target=room_timer, args=(room_code,)).start()
+        server_state_synchronizer.request_rerun()
+
+# פונקציה להבאת שאלה (כמו קודם)
+def fetch_question(cat_id):
+    url = f"https://opentdb.com/api.php?amount=1&category={cat_id}&type=multiple"
+    try:
+        r = requests.get(url, timeout=5).json()
+        if r["response_code"] == 0:
+            q = r["results"][0]
+            opts = [q["correct_answer"]] + q["incorrect_answers"]
+            random.shuffle(opts)
+            return {"question": q["question"], "correct": q["correct_answer"], "options": opts}
+    except:
+        pass
+    return {"question": "שגיאה בהבאת שאלה", "correct": "טעות", "options": ["א", "ב", "ג"]}
+
+# טיימר רקע
+def room_timer(room_code):
+    room_key = f"trivia_room_{room_code}"
+    time.sleep(room["time_per_question"] + 1)  # +1 לביטחון
+    with server_state_lock[room_key]:
+        room = server_state[room_key]
+        if not room["game_over"] and room["game_started"]:
+            calculate_scores(room)
+            room["question_count"] += 1
+            room["answers"] = {}
+            if room["question_count"] >= room["total_questions"]:
+                room["game_over"] = True
             else:
-                st.error("צריך לפחות 2 שחקנים כדי להתחיל!")
-else:
-    # משחק רץ
-    if st.session_state.game_over:
-        st.balloons()
-        st.subheader("המשחק הסתיים! 🏆")
-        winners = sorted(st.session_state.players.items(), key=lambda x: x[1], reverse=True)
-        st.write("דירוג סופי:")
-        for idx, (name, score) in enumerate(winners, 1):
-            st.write(f"{idx}. {name}: {score} נקודות")
-        
-        if player_name == st.session_state.host_name:
-            if st.button("משחק חדש?"):
-                st.session_state.game_started = False
-                st.session_state.game_over = False
-                st.session_state.players = {}
-                st.session_state.question_count = 0
-                st.rerun()
-    else:
-        q = st.session_state.current_question
-        st.markdown(f"**שאלה {st.session_state.question_count + 1}/{st.session_state.total_questions}:** {q['question']}")
+                room["current_question"] = fetch_question(room["category_id"])
+                room["timer_end"] = time.time() + room["time_per_question"]
+                threading.Thread(target=room_timer, args=(room_code,)).start()
+    server_state_synchronizer.request_rerun()
 
-        # טיימר
-        remaining = max(0, st.session_state.timer_end - time.time())
-        st.progress(remaining / st.session_state.time_per_question)
-        st.caption(f"זמן נותר: {int(remaining)} שניות")
+def calculate_scores(room):
+    correct = room["current_question"]["correct"]
+    correct_list = sorted(
+        [(p, t) for p, (a, t) in room["answers"].items() if a == correct],
+        key=lambda x: x[1]
+    )
+    points = [1000, 950, 900, 850, 800, 750, 700, 650][:len(correct_list)]
+    for (name, _), pt in zip(correct_list, points):
+        room["players"][name] = room["players"].get(name, 0) + pt
 
-        # בחירת תשובה
-        if player_name and not st.session_state.answer_submitted.get(player_name, False):
-            chosen = st.radio("בחר תשובה:", q["options"], key=f"answer_radio_{st.session_state.question_count}")
-            if st.button("שלח תשובה!"):
-                timestamp = time.time()
-                st.session_state.answers[player_name] = (chosen, timestamp)
-                st.session_state.answer_submitted[player_name] = True
-                st.success("תשובה נשלחה! מחכה לסיום הזמן...")
-                st.rerun()
-        else:
-            st.info("כבר שלחת תשובה או לא רשום.")
+# המשחק עצמו
+if room["game_started"] and not room["game_over"]:
+    q = room["current_question"]
+    st.markdown(f"**שאלה {room['question_count']+1} / {room['total_questions']}:** {q['question']}")
 
-        # למארח: אפשרות לסיים מוקדם
-        if player_name == st.session_state.host_name:
-            if st.button("סיים שאלה מוקדם (מארח בלבד)"):
-                process_question_end()
+    remaining = max(0, room["timer_end"] - time.time())
+    st.progress(remaining / room["time_per_question"])
+    st.caption(f"זמן נותר: {int(remaining)} שניות")
 
-# הערות: 
-# - כדי לשתף: פרסם ב-Streamlit Cloud (כמו שהסברתי קודם)
-# - multiplayer: Streamlit משתמש ב-rerun כדי לעדכן, אז כולם צריכים לרפרש ידנית או להשתמש ב-st.rerun אוטומטי (אפשר להוסיף לולאת sleep + rerun אבל זה לא מומלץ)
-# - לשיפור real-time: שקול להשתמש ב-Streamlit + Redis או לעבור ל-Anvil/ NiceGUI
+    if player_name and player_name not in room["answers"]:
+        choice = st.radio("בחר:", q["options"], key=f"q_{room['question_count']}_{player_name}")
+        if st.button("שלח תשובה"):
+            with server_state_lock[f"trivia_room_{room_code}"]:
+                room["answers"][player_name] = (choice, time.time())
+            st.success("נשלח! מחכה לסיום הזמן...")
+            server_state_synchronizer.request_rerun()
+
+    st.info("רפרש את הדף אם לא רואים עדכונים (או המתן 2-3 שניות)")
+
+    if player_name == room["host"]:
+        if st.button("סיים שאלה עכשיו (מארח)"):
+            with server_state_lock[f"trivia_room_{room_code}"]:
+                calculate_scores(room)
+                room["question_count"] += 1
+                room["answers"] = {}
+                if room["question_count"] >= room["total_questions"]:
+                    room["game_over"] = True
+                else:
+                    room["current_question"] = fetch_question(room["category_id"])
+                    room["timer_end"] = time.time() + room["time_per_question"]
+                    threading.Thread(target=room_timer, args=(room_code,)).start()
+            server_state_synchronizer.request_rerun()
+
+elif room["game_over"]:
+    st.balloons()
+    st.subheader("🏆 המשחק נגמר!")
+    sorted_players = sorted(room["players"].items(), key=lambda x: x[1], reverse=True)
+    for i, (name, score) in enumerate(sorted_players, 1):
+        st.write(f"{i}. {name} – {score} נקודות")
+
+    if player_name == room["host"]:
+        if st.button("אפס חדר ומשחק חדש"):
+            with server_state_lock[f"trivia_room_{room_code}"]:
+                server_state.pop(f"trivia_room_{room_code}", None)
+            st.rerun()
+
+st.caption("טיפ: שלחו את הקישור + אותו קוד חדר לחברים. כולם צריכים להיות באותו חדר.")
+st.caption("הערה: העדכונים לא תמיד מיידיים – רפרשו ידנית אם צריך.")
